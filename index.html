@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Wind It — Music Box Timer</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: #1a1410;
+      color: #e8d5b0;
+      font-family: 'Georgia', serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      user-select: none;
+    }
+
+    #weather-info {
+      font-size: 14px;
+      color: #b09060;
+      margin-bottom: 12px;
+      letter-spacing: 0.05em;
+      min-height: 20px;
+    }
+
+    #drum-canvas {
+      display: block;
+      cursor: grab;
+      border-radius: 50%;
+      box-shadow: 0 0 40px rgba(180,120,40,0.18), 0 0 80px rgba(0,0,0,0.5);
+    }
+    #drum-canvas:active { cursor: grabbing; }
+
+    #time-display {
+      font-size: 64px;
+      font-weight: bold;
+      letter-spacing: 0.08em;
+      margin-top: 24px;
+      color: #f0d890;
+      text-shadow: 0 0 20px rgba(240,216,144,0.3);
+      font-variant-numeric: tabular-nums;
+    }
+
+    #status-text {
+      font-size: 15px;
+      color: #907850;
+      margin-top: 8px;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      min-height: 22px;
+    }
+
+    #controls {
+      display: flex;
+      gap: 16px;
+      margin-top: 20px;
+    }
+
+    button {
+      background: #2e2218;
+      border: 1px solid #6a4e28;
+      color: #e8d5b0;
+      font-family: 'Georgia', serif;
+      font-size: 14px;
+      letter-spacing: 0.1em;
+      padding: 10px 28px;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: background 0.2s, border-color 0.2s;
+    }
+    button:hover { background: #3e3020; border-color: #c09050; }
+    button:disabled { opacity: 0.35; cursor: default; }
+
+    #hint {
+      font-size: 12px;
+      color: #5a4530;
+      margin-top: 18px;
+      letter-spacing: 0.06em;
+    }
+  </style>
+</head>
+<body>
+
+<div id="weather-info">— loading weather —</div>
+<canvas id="drum-canvas" width="340" height="340"></canvas>
+<div id="time-display">00:00</div>
+<div id="status-text">wind the drum to set time</div>
+<div id="controls">
+  <button id="btn-start">START</button>
+  <button id="btn-reset">RESET</button>
+</div>
+<div id="hint">drag clockwise to wind · 1 turn = 5 min · max 8 turns</div>
+
+<script>
+// ─── Constants ───────────────────────────────────────────────────────────────
+const TWO_PI       = Math.PI * 2;
+const MAX_WIND     = TWO_PI * 8;       // 8 full rotations = 40 min
+const WIND_PER_SEC = TWO_PI * 0.15;   // unwind rate per second
+const MINS_PER_ROT = 5;               // 1 rotation = 5 minutes
+
+// ─── State ───────────────────────────────────────────────────────────────────
+let wind          = 0;       // current wind level (0 .. MAX_WIND)
+let running       = false;
+let lastTick      = 0;
+let animId        = null;
+let drumAngle     = 0;       // visual rotation of drum
+
+let dragging      = false;
+let dragStartAngle = 0;
+let dragStartWind  = 0;
+
+let synth         = null;
+let weatherType   = 'sunny'; // sunny | cloudy | rainy | snowy
+let currentTune   = [];
+
+// ─── MIDI note helpers ────────────────────────────────────────────────────────
+const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+
+function midiToName(midi) {
+  const octave = Math.floor(midi / 12) - 1;
+  return NOTE_NAMES[midi % 12] + octave;
+}
+
+// ─── Tunes (MIDI note, duration in 8th notes, delay in 8th notes) ────────────
+// Format: [midi, durationBeats, offsetBeats]  (beat = 1 eighth note at 120bpm)
+const TUNES = {
+  sunny: [ // Für Elise (simplified opening)
+    [64,1,0],[63,1,1],[64,1,2],[63,1,3],[64,1,4],[59,1,5],[62,1,6],[60,1,7],
+    [57,2,8],[52,1,10],[55,1,11],[57,1,12],[59,2,13],[53,1,15],[55,1,16],
+    [57,1,17],[59,2,18],[64,1,20],[63,1,21],[64,1,22],[63,1,23],[64,1,24],
+    [59,1,25],[62,1,26],[60,1,27],[57,2,28]
+  ],
+  cloudy: [ // Gymnopédie No.1 (opening phrase)
+    [69,3,0],[74,3,3],[72,3,6],[71,3,9],[69,3,12],[67,3,15],
+    [65,3,18],[67,3,21],[69,3,24],[71,3,27],[72,6,30]
+  ],
+  rainy: [ // Clair de Lune (opening motif)
+    [74,2,0],[72,2,2],[71,2,4],[69,2,6],[67,4,8],
+    [71,2,12],[69,2,14],[67,2,16],[65,2,18],[64,4,20],
+    [67,2,24],[65,2,26],[64,2,28],[62,2,30],[60,6,32]
+  ],
+  snowy: [ // sparse high tune
+    [84,1,0],[88,1,4],[86,1,8],[91,1,12],[89,1,18],[84,1,24],[93,2,30]
+  ]
+};
+
+// ─── Synth init ───────────────────────────────────────────────────────────────
+function initSynth() {
+  if (synth) return;
+  const reverb = new Tone.Reverb({ decay: 3.5, wet: 0.55 }).toDestination();
+  synth = new Tone.PolySynth(Tone.Synth, {
+    oscillator: { type: 'triangle' },
+    envelope: { attack: 0.005, decay: 0.6, sustain: 0.1, release: 1.2 },
+    volume: -8
+  }).connect(reverb);
+}
+
+// ─── Play tune ────────────────────────────────────────────────────────────────
+function playTune() {
+  initSynth();
+  Tone.start();
+  const now  = Tone.now();
+  const beat = 0.18; // seconds per eighth note
+  currentTune.forEach(([midi, dur, offset]) => {
+    synth.triggerAttackRelease(midiToName(midi), dur * beat, now + offset * beat);
+  });
+}
+
+// ─── Weather ──────────────────────────────────────────────────────────────────
+async function fetchWeather() {
+  const el = document.getElementById('weather-info');
+  try {
+    const res  = await fetch('https://wttr.in/?format=j1');
+    const data = await res.json();
+    const cur  = data.current_condition[0];
+    const code = parseInt(cur.weatherCode, 10);
+    const temp = cur.temp_C;
+    const desc = cur.weatherDesc[0].value;
+
+    // Map weather code to type
+    if ([113].includes(code))                          weatherType = 'sunny';
+    else if ([116,119,122,143,248,260].includes(code)) weatherType = 'cloudy';
+    else if (code >= 176 && code <= 284)               weatherType = 'rainy';
+    else if (code >= 320 && code <= 395)               weatherType = 'snowy';
+    else if (code >= 200 && code <= 232)               weatherType = 'rainy';
+    else                                               weatherType = 'cloudy';
+
+    el.textContent = `${temp}°C · ${desc}`;
+  } catch {
+    el.textContent = '— weather unavailable —';
+    weatherType = 'sunny';
+  }
+  currentTune = TUNES[weatherType];
+}
+
+// ─── Canvas drawing ───────────────────────────────────────────────────────────
+const canvas = document.getElementById('drum-canvas');
+const ctx    = canvas.getContext('2d');
+const CX     = canvas.width  / 2;
+const CY     = canvas.height / 2;
+const R      = 155; // drum outer radius
+
+function drawBox() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Outer ring
+  const grad = ctx.createRadialGradient(CX, CY, R * 0.6, CX, CY, R);
+  grad.addColorStop(0, '#3a2a18');
+  grad.addColorStop(1, '#1e1408');
+  ctx.beginPath();
+  ctx.arc(CX, CY, R, 0, TWO_PI);
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  // Rim
+  ctx.beginPath();
+  ctx.arc(CX, CY, R, 0, TWO_PI);
+  ctx.strokeStyle = '#8a6030';
+  ctx.lineWidth = 4;
+  ctx.stroke();
+
+  // Inner drum face
+  ctx.beginPath();
+  ctx.arc(CX, CY, R * 0.82, 0, TWO_PI);
+  ctx.fillStyle = '#251a0e';
+  ctx.fill();
+  ctx.strokeStyle = '#6a4820';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // Draw spring
+  drawSpring();
+
+  // Draw pins (gold dots for tune notes)
+  const tune   = currentTune.length ? currentTune : TUNES.sunny;
+  const maxOff = tune.reduce((m, n) => Math.max(m, n[2]), 0) || 1;
+  const pinR   = R * 0.62;
+
+  ctx.save();
+  ctx.translate(CX, CY);
+  ctx.rotate(drumAngle);
+
+  tune.forEach(([midi, , offset]) => {
+    const angle    = (offset / maxOff) * TWO_PI - Math.PI / 2;
+    const noteIdx  = midi % 12;
+    const radialR  = pinR * (0.55 + (noteIdx / 12) * 0.45);
+    const px       = Math.cos(angle) * radialR;
+    const py       = Math.sin(angle) * radialR;
+
+    ctx.beginPath();
+    ctx.arc(px, py, 4, 0, TWO_PI);
+    ctx.fillStyle = '#d4a030';
+    ctx.fill();
+    ctx.strokeStyle = '#f0c060';
+    ctx.lineWidth = 0.8;
+    ctx.stroke();
+  });
+
+  ctx.restore();
+
+  // Center cap
+  ctx.beginPath();
+  ctx.arc(CX, CY, 14, 0, TWO_PI);
+  const capGrad = ctx.createRadialGradient(CX - 3, CY - 3, 1, CX, CY, 14);
+  capGrad.addColorStop(0, '#d0a040');
+  capGrad.addColorStop(1, '#7a5020');
+  ctx.fillStyle = capGrad;
+  ctx.fill();
+  ctx.strokeStyle = '#c09030';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+}
+
+// ─── Draw spiral spring ───────────────────────────────────────────────────────
+function drawSpring() {
+  const windFrac = wind / MAX_WIND;           // 0..1
+  const coils    = 1.5 + windFrac * 5.5;     // 1.5 loose → 7 tight
+  const maxR     = R * 0.38;
+  const minR     = 6;
+  const steps    = Math.floor(coils * 60);
+
+  ctx.save();
+  ctx.translate(CX, CY);
+  ctx.rotate(drumAngle);
+
+  ctx.beginPath();
+  for (let i = 0; i <= steps; i++) {
+    const t     = i / steps;
+    const angle = t * coils * TWO_PI - Math.PI / 2;
+    const r     = minR + (maxR - minR) * (1 - t);
+    const x     = Math.cos(angle) * r;
+    const y     = Math.sin(angle) * r;
+    i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+  }
+
+  const alpha = 0.35 + windFrac * 0.45;
+  ctx.strokeStyle = `rgba(180,130,50,${alpha})`;
+  ctx.lineWidth   = 1.2;
+  ctx.stroke();
+  ctx.restore();
+}
+
+// ─── Time display ─────────────────────────────────────────────────────────────
+function updateTimeDisplay() {
+  const totalSecs = Math.round((wind / TWO_PI) * MINS_PER_ROT * 60);
+  const mm = String(Math.floor(totalSecs / 60)).padStart(2, '0');
+  const ss = String(totalSecs % 60).padStart(2, '0');
+  document.getElementById('time-display').textContent = `${mm}:${ss}`;
+}
+
+function setStatus(txt) {
+  document.getElementById('status-text').textContent = txt;
+}
+
+// ─── Tick (countdown) ─────────────────────────────────────────────────────────
+function tick(ts) {
+  if (!running) return;
+
+  if (lastTick === 0) lastTick = ts;
+  const dt = (ts - lastTick) / 1000;
+  lastTick = ts;
+
+  wind      -= WIND_PER_SEC * dt;
+  drumAngle += WIND_PER_SEC * dt;
+
+  if (wind <= 0) {
+    wind    = 0;
+    running = false;
+    updateTimeDisplay();
+    drawBox();
+    setStatus("time's up ✦");
+    playTune();
+    document.getElementById('btn-start').textContent = 'START';
+    return;
+  }
+
+  updateTimeDisplay();
+  drawBox();
+  animId = requestAnimationFrame(tick);
+}
+
+// ─── Drag interaction ─────────────────────────────────────────────────────────
+function getAngle(e) {
+  const rect = canvas.getBoundingClientRect();
+  const cx   = rect.left + rect.width  / 2;
+  const cy   = rect.top  + rect.height / 2;
+  const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+  const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+  return Math.atan2(clientY - cy, clientX - cx);
+}
+
+function onMove(e) {
+  if (!dragging) return;
+  e.preventDefault();
+
+  const angle = getAngle(e);
+  let delta   = angle - dragStartAngle;
+
+  // Normalize to [-PI, PI]
+  while (delta >  Math.PI) delta -= TWO_PI;
+  while (delta < -Math.PI) delta += TWO_PI;
+
+  // Clockwise = positive delta = wind up
+  let newWind = dragStartWind + delta;
+  newWind = Math.max(0, Math.min(MAX_WIND, newWind));
+  wind    = newWind;
+
+  updateTimeDisplay();
+  drawBox();
+}
+
+canvas.addEventListener('mousedown', e => {
+  dragging       = true;
+  dragStartAngle = getAngle(e);
+  dragStartWind  = wind;
+});
+canvas.addEventListener('mousemove', onMove);
+canvas.addEventListener('mouseup',   () => { dragging = false; });
+canvas.addEventListener('mouseleave',() => { dragging = false; });
+
+canvas.addEventListener('touchstart', e => {
+  dragging       = true;
+  dragStartAngle = getAngle(e);
+  dragStartWind  = wind;
+}, { passive: false });
+canvas.addEventListener('touchmove',  onMove, { passive: false });
+canvas.addEventListener('touchend',   () => { dragging = false; });
+
+// ─── Buttons ──────────────────────────────────────────────────────────────────
+document.getElementById('btn-start').addEventListener('click', async () => {
+  if (wind <= 0) return;
+  await Tone.start();
+  initSynth();
+
+  if (running) {
+    // Pause
+    running = false;
+    cancelAnimationFrame(animId);
+    lastTick = 0;
+    setStatus('paused');
+    document.getElementById('btn-start').textContent = 'RESUME';
+  } else {
+    // Start / Resume
+    running  = true;
+    lastTick = 0;
+    setStatus('ticking…');
+    document.getElementById('btn-start').textContent = 'PAUSE';
+    animId = requestAnimationFrame(tick);
+  }
+});
+
+document.getElementById('btn-reset').addEventListener('click', () => {
+  running   = false;
+  wind      = 0;
+  drumAngle = 0;
+  lastTick  = 0;
+  cancelAnimationFrame(animId);
+  if (synth) { synth.releaseAll(); }
+  updateTimeDisplay();
+  drawBox();
+  setStatus('wind the drum to set time');
+  document.getElementById('btn-start').textContent = 'START';
+});
+
+// ─── Init ─────────────────────────────────────────────────────────────────────
+(async () => {
+  await fetchWeather();
+  currentTune = TUNES[weatherType];
+  updateTimeDisplay();
+  drawBox();
+})();
+</script>
+</body>
+</html>
